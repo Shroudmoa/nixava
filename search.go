@@ -8,12 +8,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
 )
 
+// The credentials below are the public ones embedded in the search.nixos.org
+// frontend. They are not secrets.
 const (
 	esUser = "aWVSALXpZv"
 	esPass = "X8gPHnzL52wFEekuxsfQ9cSh"
@@ -21,33 +22,45 @@ const (
 
 var (
 	esSchema    = "48"
-	versionRe   = regexp.MustCompile(`^(\d+\.\d+)`)
 	probeClient = &http.Client{Timeout: 3 * time.Second}
+	esClient    = &http.Client{Timeout: 20 * time.Second}
 )
 
-type Response struct {
+type esResponse struct {
 	Hits struct {
 		Total struct {
 			Value int `json:"value"`
 		} `json:"total"`
-		Hits []Hit `json:"hits"`
+		Hits []struct {
+			Source esSource `json:"_source"`
+		} `json:"hits"`
 	} `json:"hits"`
 	Error *json.RawMessage `json:"error,omitempty"`
 }
 
-type Hit struct {
-	Source Package `json:"_source"`
-}
+// esSource is the union of the package and option documents that live in
+// the same search.nixos.org index.
+type esSource struct {
+	Type string `json:"type"`
 
-type Package struct {
-	Attr        string    `json:"package_attr_name"`
-	Version     string    `json:"package_pversion"`
-	Description string    `json:"package_description"`
-	Programs    []string  `json:"package_programs"`
-	Homepage    any       `json:"package_homepage"`
-	Licenses    []License `json:"package_license_set"`
-	Pname       string    `json:"package_pname"`
-	LongDesc    string    `json:"package_longDescription"`
+	// package
+	Attr        string          `json:"package_attr_name"`
+	Version     string          `json:"package_pversion"`
+	Description string          `json:"package_description"`
+	LongDesc    string          `json:"package_longDescription"`
+	Programs    []string        `json:"package_programs"`
+	Homepage    json.RawMessage `json:"package_homepage"`
+	Licenses    []License       `json:"package_license_set"`
+	Pname       string          `json:"package_pname"`
+
+	// option
+	OptionName    string `json:"option_name"`
+	OptionDesc    string `json:"option_description"`
+	OptionType    string `json:"option_type"`
+	OptionDefault string `json:"option_default"`
+	OptionExample string `json:"option_example"`
+	OptionSource  string `json:"option_source"`
+	OptionFlake   any    `json:"option_flake"`
 }
 
 type License struct {
@@ -74,13 +87,149 @@ func (l *License) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func search(query, channel string, size, from int) (*Response, time.Duration, error) {
-	return doSearch(query, channel, size, from, false)
+func esKind(cat Category) string {
+	if cat == CatOptions {
+		return "option"
+	}
+	return "package"
 }
 
-func doSearch(query, channel string, size, from int, retried bool) (*Response, time.Duration, error) {
+// searchES runs a live search against search.nixos.org and normalizes the
+// hits into Items.
+func searchES(cat Category, query, channel string, from, size int) ([]Item, int, time.Duration, error) {
+	kind := esKind(cat)
+	res, elapsed, err := doSearch(kind, query, channel, size, from, false)
+	if err != nil {
+		return nil, 0, elapsed, err
+	}
+	items := make([]Item, 0, len(res.Hits.Hits))
+	for _, h := range res.Hits.Hits {
+		items = append(items, mapES(kind, h.Source, channel))
+	}
+	return items, res.Hits.Total.Value, elapsed, nil
+}
+
+func mapES(kind string, s esSource, channel string) Item {
+	if kind == "option" {
+		return mapOption(s, channel)
+	}
+	return mapPackage(s)
+}
+
+func mapPackage(s esSource) Item {
+	it := Item{
+		Title:    nvl(s.Attr, s.Pname),
+		Version:  s.Version,
+		Desc:     nvl(stripHTML(s.Description), "-"),
+		Programs: s.Programs,
+		License:  licenseLine(s.Licenses),
+		Homepage: firstString(s.Homepage),
+	}
+	if ld := stripHTML(s.LongDesc); ld != "" && ld != it.Desc {
+		it.Extra = append(it.Extra, KV{"about", ld})
+	}
+	if it.Homepage != "" {
+		it.Source = it.Homepage
+	}
+	it.Commands = []Command{
+		{"nix profile", "nix profile install nixpkgs#" + it.Title},
+		{"nix-env", "nix-env -iA nixpkgs." + it.Title},
+	}
+	it.prepare()
+	return it
+}
+
+func mapOption(s esSource, channel string) Item {
+	name := s.OptionName
+	it := Item{
+		Title:   name,
+		Desc:    nvl(stripHTML(s.OptionDesc), "-"),
+		Type:    s.OptionType,
+		Default: strings.TrimSpace(s.OptionDefault),
+		Example: strings.TrimSpace(s.OptionExample),
+	}
+	it.Source = fmt.Sprintf(
+		"https://search.nixos.org/options?channel=%s&from=0&size=1&sort=relevance&query=%s&show=%s",
+		channel, urlQuery(name), urlQuery(name),
+	)
+	if s.OptionSource != "" {
+		it.Extra = append(it.Extra, KV{"declared in", s.OptionSource})
+	}
+	if s.OptionFlake != nil {
+		if f, ok := s.OptionFlake.(string); ok && f != "" {
+			it.Extra = append(it.Extra, KV{"flake", f})
+		}
+	}
+	it.Commands = []Command{{"snippet", optionSnippet(it)}}
+	it.prepare()
+	return it
+}
+
+// optionSnippet turns an option into a `name = value;` line using its
+// default when one exists.
+func optionSnippet(it Item) string {
+	val := strings.TrimSpace(it.Default)
+	switch val {
+	case "":
+		val = "<value>"
+	case "true", "false":
+		// keep as-is
+	}
+	if strings.Contains(val, "\n") {
+		return it.Title + " = " + val + ";"
+	}
+	return it.Title + " = " + val + ";"
+}
+
+func urlQuery(s string) string {
+	r := strings.NewReplacer(
+		" ", "%20",
+		"#", "%23",
+		"&", "%26",
+		"?", "%3F",
+		"=", "%3D",
+		"+", "%2B",
+		"%", "%25",
+	)
+	return r.Replace(s)
+}
+
+func firstString(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	var arr []string
+	if json.Unmarshal(raw, &arr) == nil && len(arr) > 0 {
+		return arr[0]
+	}
+	return ""
+}
+
+func licenseLine(ls []License) string {
+	if len(ls) == 0 {
+		return ""
+	}
+	out := make([]string, 0, len(ls))
+	for _, l := range ls {
+		switch {
+		case l.Raw != "":
+			out = append(out, l.Raw)
+		case l.SpdxID != "":
+			out = append(out, l.SpdxID)
+		case l.FullName != "":
+			out = append(out, l.FullName)
+		}
+	}
+	return strings.Join(out, ", ")
+}
+
+func doSearch(kind, query, channel string, size, from int, retried bool) (*esResponse, time.Duration, error) {
 	url := fmt.Sprintf("https://search.nixos.org/backend/latest-%s-nixos-%s/_search", esSchema, channel)
-	payload := buildQuery(query, size, from)
+	payload := buildQuery(kind, query, size, from)
 
 	start := time.Now()
 	req, err := http.NewRequest("POST", url, strings.NewReader(payload))
@@ -90,7 +239,7 @@ func doSearch(query, channel string, size, from int, retried bool) (*Response, t
 	req.SetBasicAuth(esUser, esPass)
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := esClient.Do(req)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -102,7 +251,7 @@ func doSearch(query, channel string, size, from int, retried bool) (*Response, t
 		return nil, 0, err
 	}
 
-	var out Response
+	var out esResponse
 	if err := json.Unmarshal(body, &out); err != nil {
 		return nil, 0, err
 	}
@@ -119,7 +268,7 @@ func doSearch(query, channel string, size, from int, retried bool) (*Response, t
 			if s, ok := resolveSchema(channel); ok {
 				esSchema = s
 				saveSchema(s)
-				return doSearch(query, channel, size, from, true)
+				return doSearch(kind, query, channel, size, from, true)
 			}
 		}
 		if reason != "" {
@@ -209,49 +358,57 @@ func saveSchema(schema string) {
 	_ = os.WriteFile(p, []byte(schema+"\n"), 0o644)
 }
 
-func buildQuery(query string, size, from int) string {
+func buildQuery(kind, query string, size, from int) string {
+	fields := []string{
+		"package_attr_name^9",
+		"package_attr_name.*^5.4",
+		"package_pname^6",
+		"package_pname.*^3.6",
+		"package_description^1.3",
+		"package_longDescription^1",
+	}
+	programFields := []string{"package_programs^7.5"}
+	if kind == "option" {
+		fields = []string{
+			"option_name^9",
+			"option_name.*^5.4",
+			"option_description^1.3",
+		}
+		programFields = nil
+	}
+
+	queries := []map[string]any{{
+		"multi_match": map[string]any{
+			"type":     "cross_fields",
+			"query":    query,
+			"analyzer": "whitespace",
+			"operator": "and",
+			"fields":   fields,
+		},
+	}}
+	if len(programFields) > 0 {
+		queries = append(queries, map[string]any{
+			"multi_match": map[string]any{
+				"type":      "best_fields",
+				"query":     query,
+				"analyzer":  "whitespace",
+				"operator":  "and",
+				"fields":    programFields,
+				"fuzziness": 1,
+			},
+		})
+	}
+
 	q := map[string]any{
 		"from": from,
 		"size": size,
 		"query": map[string]any{
 			"bool": map[string]any{
 				"filter": []map[string]any{
-					{"term": map[string]any{"type": map[string]any{"value": "package"}}},
+					{"term": map[string]any{"type": map[string]any{"value": kind}}},
 				},
 				"must": []map[string]any{
-					{
-						"dis_max": map[string]any{
-							"tie_breaker": 0.7,
-							"queries": []map[string]any{
-								{
-									"multi_match": map[string]any{
-										"type":     "cross_fields",
-										"query":    query,
-										"analyzer": "whitespace",
-										"operator": "and",
-										"fields": []string{
-											"package_attr_name^9",
-											"package_attr_name.*^5.4",
-											"package_pname^6",
-											"package_pname.*^3.6",
-											"package_description^1.3",
-											"package_longDescription^1",
-										},
-									},
-								},
-								{
-									"multi_match": map[string]any{
-										"type":      "best_fields",
-										"query":     query,
-										"analyzer":  "whitespace",
-										"operator":  "and",
-										"fields":    []string{"package_programs^7.5"},
-										"fuzziness": 1,
-									},
-								},
-							},
-						},
-					},
+					{"dis_max": map[string]any{"tie_breaker": 0.7, "queries": queries}},
 				},
 			},
 		},

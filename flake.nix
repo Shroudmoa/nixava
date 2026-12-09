@@ -1,5 +1,5 @@
 {
-  description = "nixava";
+  description = "nixava - TUI for searching the Nix ecosystem";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
@@ -14,12 +14,14 @@
       {
         packages.default = pkgs.buildGoModule {
           pname = "nixava";
-          version = "0.1.0";
+          version = "0.2.0";
           src = ./.;
-          vendorHash = "sha256-SyGX4R4X7uFiZlmpa7wD1MDFF3tNw/cjg2XWUiCqX7E=";
+          vendorHash = "sha256-9Emf1+or1V/RetSWW/3u5yoIzrgIfXuHetebxWK8puQ=";
           meta = {
-            description = "NixOS package search TUI";
+            description = "TUI for searching the Nix ecosystem";
+            homepage = "https://github.com/Shroudmoa/nixava";
             license = pkgs.lib.licenses.mit;
+            mainProgram = "nixava";
           };
         };
       });
