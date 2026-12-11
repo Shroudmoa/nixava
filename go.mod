@@ -1,4 +1,4 @@
-module nixava
+module github.com/Shroudmoa/nixava
 
 go 1.26.0
 

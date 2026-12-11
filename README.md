@@ -1,35 +1,34 @@
 # nixava
 
-TUI for searching the Nix ecosystem.
+Another day, another TUI for nixpkgs.
 
 One three-pane Bubbletea TUI over six categories: packages, NixOS options,
 the NixOS wiki, Home Manager options, nix-darwin options, and a curated index
 of third-party flakes and modules.
 
-## Layout
+## Install
 
+```sh
+nix profile install github:Shroudmoa/nixava
 ```
-╭┤categories├──────╮╭┤Packages├────────╮╭┤detail├──────╮
-│ ▸ 1 pkg          ││ nginx     1.30.4 ││ nginx   1.30.4    │
-...
-╰────────────╯╰────────────╯╰──────╯
+
+```sh
+go install github.com/Shroudmoa/nixava@main    # main
+go install github.com/Shroudmoa/nixava@v1-slim # v1-slim (slim)
 ```
+
+```sh
+go build -o nixava .
+```
+
+
+
+## Layout
 
 - **categories** (rail): `j/k` move, `l` open results, `h` back to search.
 - **results**: live query results, `j/k` move, `enter` expand, `space` pin,
   `l` open detail, `h` rail.
 - **detail**: selected item, `j/k` move selection, `h`/`l` go back.
-
-## Sources
-
-| Category     | Source                                                        |
-| ------------ | ------------------------------------------------------------- |
-| packages     | search.nixos.org (Elasticsearch)                             |
-| options      | search.nixos.org options index (`type: option`)              |
-| wiki         | live MediaWiki API (`action=query`, search snippets)         |
-| home-manager| rendered Home Manager manual HTML + 7 day cache              |
-| darwin       | rendered nix-darwin manual HTML + 7 day cache                |
-| flakes       | curated `flakes.json` index                                  |
 
 ## Keys
 
@@ -52,22 +51,17 @@ of third-party flakes and modules.
 | `esc`         | back / clear query / quit                    |
 | `q`           | quit (browse states)                         |
 
-## Install
 
-```sh
-nix profile install github:Shroudmoa/nixava
-```
 
-```sh
-go build -o nixava .
-```
+## Sources
 
-## Development
+| Category     | Source                                                        |
+| ------------ | ------------------------------------------------------------- |
+| packages     | search.nixos.org (Elasticsearch)                             |
+| options      | search.nixos.org options index (`type: option`)              |
+| wiki         | live MediaWiki API (`action=query`, search snippets)         |
+| home-manager| rendered Home Manager manual HTML + 7 day cache              |
+| darwin       | rendered nix-darwin manual HTML + 7 day cache                |
+| flakes       | curated `flakes.json` index                                  |
 
-```sh
-go test ./...
-NIXAVA_LIVE_TESTS=1 go test -run Live -v .
-go vet ./...
-gofmt -l .
-nix build
-```
+
